@@ -2,6 +2,14 @@
 
 All notable changes to the **EcoTherm Wolf** integration.
 
+## 2.1.2
+
+### Fixed
+- **Gateway reboot is no longer logged as failed when it worked.** The ISM7
+  restarts right after taking the reboot request and does not answer it (seen
+  on firmware 5.20). A missing answer now counts as sent, so the optional
+  notification is delivered too. An unreachable gateway is still a failure.
+
 ## 2.1.1
 
 ### Fixed

@@ -1571,24 +1571,43 @@ class EcothermWolfCoordinator(DataUpdateCoordinator[dict[SubscriptionKey, Any]])
 
         Replicates the legacy ``shell_command`` curl: an HTTP-basic-auth,
         form-urlencoded POST (``name=reboKickoff&rebo=init``) to
-        ``/protect/reboot.htm``. Uses HA's shared aiohttp session. A dead
-        gateway may refuse/timeout the HTTP endpoint too, or drop the socket
-        mid-reboot -- all logged and reported as "not sent" (no notify), the
-        cooldown already guards against hammering.
+        ``/protect/reboot.htm``. Uses HA's shared aiohttp session.
+
+        The gateway restarts right after taking the request and usually never
+        answers it (seen on firmware 5.20). So once connected, a timeout or a
+        dropped socket counts as sent. Only a gateway we can't connect to is
+        a failure ("not sent", no notify); the cooldown already guards
+        against hammering.
         """
         session = async_get_clientsession(self.hass)
         url = f"http://{self._reboot_host}{REBOOT_PATH}"
         auth = aiohttp.BasicAuth(self._reboot_username, self._reboot_password)
+        # The connect limit is the shorter one, so a connect timeout surfaces
+        # as ConnectionTimeoutError and not as the total timeout.
+        timeout = aiohttp.ClientTimeout(
+            total=REBOOT_HTTP_TIMEOUT_SECONDS,
+            connect=REBOOT_HTTP_TIMEOUT_SECONDS * 2 / 3,
+        )
         try:
-            async with asyncio.timeout(REBOOT_HTTP_TIMEOUT_SECONDS):
-                async with session.post(
-                    url, data=dict(REBOOT_FORM_DATA), auth=auth,
-                ) as resp:
-                    _LOGGER.info(
-                        "ISM7 reboot POST %s -> HTTP %s", url, resp.status,
-                    )
-                    return True
-        except (TimeoutError, aiohttp.ClientError, OSError) as e:
+            async with session.post(
+                url, data=dict(REBOOT_FORM_DATA), auth=auth, timeout=timeout,
+            ) as resp:
+                _LOGGER.info(
+                    "ISM7 reboot POST %s -> HTTP %s", url, resp.status,
+                )
+                return True
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as e:
+            _LOGGER.warning("ISM7 reboot request to %s failed: %s", url, e)
+            return False
+        except (
+            TimeoutError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError,
+        ):
+            _LOGGER.info(
+                "ISM7 reboot POST %s sent, no answer (normal: the gateway is "
+                "restarting)", url,
+            )
+            return True
+        except (aiohttp.ClientError, OSError) as e:
             _LOGGER.warning("ISM7 reboot request to %s failed: %s", url, e)
             return False
 

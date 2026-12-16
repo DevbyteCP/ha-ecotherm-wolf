@@ -10,6 +10,10 @@ password is configured.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -170,6 +174,79 @@ async def test_reboot_http_returns_false_on_client_error(
     coord = _coord(hass)
     session = MagicMock()
     session.post = MagicMock(side_effect=aiohttp.ClientError("boom"))
+    with patch(
+        "custom_components.ecotherm_wolf.coordinator.async_get_clientsession",
+        return_value=session,
+    ):
+        ok = await coord._reboot_gateway_http()
+    assert ok is False
+
+
+# The gateway restarts right after taking the request and never answers it
+# (seen live on firmware 5.20). These tests use a real local TCP server.
+@asynccontextmanager
+async def _gateway(*, hang_up: bool) -> AsyncIterator[tuple[str, list[bytes]]]:
+    """Gateway stand-in: takes the request, then hangs up or stays silent."""
+    received: list[bytes] = []
+    release = asyncio.Event()
+
+    async def _handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
+        received.append(await reader.readuntil(b"rebo=init"))
+        if not hang_up:
+            await release.wait()
+        writer.close()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        yield f"127.0.0.1:{port}", received
+    finally:
+        release.set()
+        server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang_up", [True, False], ids=["hangs_up", "silent"])
+async def test_reboot_http_no_answer_after_request_counts_as_sent(
+    hass: HomeAssistant, socket_enabled: None,
+    caplog: pytest.LogCaptureFixture, hang_up: bool,
+) -> None:
+    async with _gateway(hang_up=hang_up) as (host, received):
+        coord = _coord(hass, reboot_host=host)
+        with patch(
+            "custom_components.ecotherm_wolf.coordinator."
+            "REBOOT_HTTP_TIMEOUT_SECONDS", 0.5,
+        ), caplog.at_level(logging.INFO):
+            ok = await coord._reboot_gateway_http()
+
+    assert len(received) == 1
+    assert ok is True
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_reboot_http_connection_refused_is_a_failure(
+    hass: HomeAssistant, socket_enabled: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with _gateway(hang_up=True) as (host, _):
+        pass  # server is gone again, the port refuses connections
+    coord = _coord(hass, reboot_host=host)
+    ok = await coord._reboot_gateway_http()
+    assert ok is False
+    assert "failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reboot_http_connect_timeout_is_a_failure(
+    hass: HomeAssistant,
+) -> None:
+    """The request never left -- unlike a timeout while awaiting the answer."""
+    coord = _coord(hass)
+    session = MagicMock()
+    session.post = MagicMock(side_effect=aiohttp.ConnectionTimeoutError("connect"))
     with patch(
         "custom_components.ecotherm_wolf.coordinator.async_get_clientsession",
         return_value=session,
