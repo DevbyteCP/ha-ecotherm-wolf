@@ -2,6 +2,16 @@
 
 All notable changes to the **EcoTherm Wolf** integration.
 
+## 2.1.3
+
+### Fixed
+- **A refused gateway reboot is now logged as failed.** With a wrong reboot
+  password (HTTP 401) the integration reported a successful restart and sent
+  the notification. The log now points to the user name and password.
+
+### Changed
+- The reboot login no longer uses `aiohttp.BasicAuth`, which aiohttp 4 removes.
+
 ## 2.1.2
 
 ### Fixed

@@ -26,7 +26,6 @@ import aiohttp  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 
 from custom_components.ecotherm_wolf.const import (  # noqa: E402
-    REBOOT_FORM_DATA,
     REBOOT_PATH,
 )
 from custom_components.ecotherm_wolf.coordinator import (  # noqa: E402
@@ -136,38 +135,6 @@ async def test_no_notify_when_http_failed(hass: HomeAssistant) -> None:
 
 # -- the actual HTTP POST --------------------------------------------------- #
 @pytest.mark.asyncio
-async def test_reboot_http_posts_form_with_basic_auth(hass: HomeAssistant) -> None:
-    coord = _coord(
-        hass, reboot_host="192.0.2.10",
-        reboot_username="admin", reboot_password="secret",
-    )
-
-    class _Resp:
-        status = 200
-
-        async def __aenter__(self) -> _Resp:
-            return self
-
-        async def __aexit__(self, *exc: object) -> bool:
-            return False
-
-    session = MagicMock()
-    session.post = MagicMock(return_value=_Resp())
-    with patch(
-        "custom_components.ecotherm_wolf.coordinator.async_get_clientsession",
-        return_value=session,
-    ):
-        ok = await coord._reboot_gateway_http()
-
-    assert ok is True
-    session.post.assert_called_once()
-    args, kwargs = session.post.call_args
-    assert args[0] == f"http://192.0.2.10{REBOOT_PATH}"
-    assert kwargs["data"] == dict(REBOOT_FORM_DATA)
-    assert kwargs["auth"] == aiohttp.BasicAuth("admin", "secret")
-
-
-@pytest.mark.asyncio
 async def test_reboot_http_returns_false_on_client_error(
     hass: HomeAssistant,
 ) -> None:
@@ -185,8 +152,10 @@ async def test_reboot_http_returns_false_on_client_error(
 # The gateway restarts right after taking the request and never answers it
 # (seen live on firmware 5.20). These tests use a real local TCP server.
 @asynccontextmanager
-async def _gateway(*, hang_up: bool) -> AsyncIterator[tuple[str, list[bytes]]]:
-    """Gateway stand-in: takes the request, then hangs up or stays silent."""
+async def _gateway(
+    *, hang_up: bool = True, status: str | None = None,
+) -> AsyncIterator[tuple[str, list[bytes]]]:
+    """Gateway stand-in: answers with ``status``, hangs up or stays silent."""
     received: list[bytes] = []
     release = asyncio.Event()
 
@@ -194,7 +163,10 @@ async def _gateway(*, hang_up: bool) -> AsyncIterator[tuple[str, list[bytes]]]:
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> None:
         received.append(await reader.readuntil(b"rebo=init"))
-        if not hang_up:
+        if status is not None:
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+            await writer.drain()
+        elif not hang_up:
             await release.wait()
         writer.close()
 
@@ -205,6 +177,47 @@ async def _gateway(*, hang_up: bool) -> AsyncIterator[tuple[str, list[bytes]]]:
     finally:
         release.set()
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_reboot_http_posts_form_with_basic_auth(
+    hass: HomeAssistant, socket_enabled: None,
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    async with _gateway(status="200 OK") as (host, received):
+        coord = _coord(
+            hass, reboot_host=host,
+            reboot_username="admin", reboot_password="secret",
+        )
+        ok = await coord._reboot_gateway_http()
+
+    assert ok is True
+    head, _, body = received[0].decode().partition("\r\n\r\n")
+    assert head.startswith(f"POST {REBOOT_PATH} HTTP/1.1\r\n")
+    # base64 of "admin:secret"
+    assert "Authorization: Basic YWRtaW46c2VjcmV0" in head
+    assert "application/x-www-form-urlencoded" in head
+    assert body == "name=reboKickoff&rebo=init"
+    # aiohttp 4 drops BasicAuth / auth= -- don't depend on them.
+    assert not [w for w in recwarn if "auth" in str(w.message).lower()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status", ["401 Unauthorized", "404 Not Found", "500 Internal Server Error"],
+)
+async def test_reboot_http_error_status_is_a_failure(
+    hass: HomeAssistant, socket_enabled: None,
+    caplog: pytest.LogCaptureFixture, status: str,
+) -> None:
+    """E.g. a wrong reboot password: the gateway refuses, nothing restarts."""
+    async with _gateway(status=status) as (host, received):
+        coord = _coord(hass, reboot_host=host)
+        ok = await coord._reboot_gateway_http()
+
+    assert len(received) == 1
+    assert ok is False
+    assert f"HTTP {status[:3]}" in caplog.text
 
 
 @pytest.mark.asyncio

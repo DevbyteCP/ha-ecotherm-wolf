@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from base64 import b64encode
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1567,7 +1568,7 @@ class EcothermWolfCoordinator(DataUpdateCoordinator[dict[SubscriptionKey, Any]])
             await self._notify_reboot(failures)
 
     async def _reboot_gateway_http(self) -> bool:
-        """POST the ISM7 firmware reboot endpoint. True if the request went out.
+        """POST the ISM7 firmware reboot endpoint. True if it was accepted.
 
         Replicates the legacy ``shell_command`` curl: an HTTP-basic-auth,
         form-urlencoded POST (``name=reboKickoff&rebo=init``) to
@@ -1575,13 +1576,18 @@ class EcothermWolfCoordinator(DataUpdateCoordinator[dict[SubscriptionKey, Any]])
 
         The gateway restarts right after taking the request and usually never
         answers it (seen on firmware 5.20). So once connected, a timeout or a
-        dropped socket counts as sent. Only a gateway we can't connect to is
-        a failure ("not sent", no notify); the cooldown already guards
-        against hammering.
+        dropped socket counts as sent. A gateway we can't connect to or that
+        refuses (e.g. HTTP 401, wrong password) is a failure (no notify); the
+        cooldown already guards against hammering.
         """
         session = async_get_clientsession(self.hass)
         url = f"http://{self._reboot_host}{REBOOT_PATH}"
-        auth = aiohttp.BasicAuth(self._reboot_username, self._reboot_password)
+        # Built by hand: aiohttp 4 drops BasicAuth, and its replacement is
+        # missing in the aiohttp of the oldest supported HA version.
+        credentials = f"{self._reboot_username}:{self._reboot_password}"
+        headers = {
+            "Authorization": f"Basic {b64encode(credentials.encode()).decode()}",
+        }
         # The connect limit is the shorter one, so a connect timeout surfaces
         # as ConnectionTimeoutError and not as the total timeout.
         timeout = aiohttp.ClientTimeout(
@@ -1590,8 +1596,17 @@ class EcothermWolfCoordinator(DataUpdateCoordinator[dict[SubscriptionKey, Any]])
         )
         try:
             async with session.post(
-                url, data=dict(REBOOT_FORM_DATA), auth=auth, timeout=timeout,
+                url, data=dict(REBOOT_FORM_DATA), headers=headers,
+                timeout=timeout,
             ) as resp:
+                if resp.status >= 400:
+                    _LOGGER.warning(
+                        "ISM7 reboot request to %s refused: HTTP %s%s",
+                        url, resp.status,
+                        " (check the reboot user name and password)"
+                        if resp.status in (401, 403) else "",
+                    )
+                    return False
                 _LOGGER.info(
                     "ISM7 reboot POST %s -> HTTP %s", url, resp.status,
                 )
